@@ -1,0 +1,488 @@
+package editor
+
+import (
+	"errors"
+	"os"
+)
+
+// ErrNoFilepath is returned when trying to save without a filepath.
+var ErrNoFilepath = errors.New("no filepath set")
+
+// Editor coordinates the buffer, cursor, and viewport.
+type Editor struct {
+	Buffer    *Buffer
+	Cursor    *Cursor
+	Viewport  *Viewport
+	UndoStack *UndoStack
+
+	// File info
+	Filepath string
+	Dirty    bool
+}
+
+// New creates a new editor instance.
+func New() *Editor {
+	return &Editor{
+		Buffer:    NewBuffer(),
+		Cursor:    NewCursor(),
+		Viewport:  NewViewport(80, 24),
+		UndoStack: NewUndoStack(),
+		Dirty:     false,
+	}
+}
+
+// OpenFile loads a file into the editor. If the file doesn't exist,
+// creates an empty buffer with the filepath set (file created on save).
+func (e *Editor) OpenFile(filepath string) error {
+	data, err := os.ReadFile(filepath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// File doesn't exist - create empty buffer with path set
+			e.Buffer = NewBuffer()
+			e.Cursor = NewCursor()
+			e.UndoStack = NewUndoStack()
+			e.Filepath = filepath
+			e.Dirty = true
+			return nil
+		}
+		return err
+	}
+
+	e.Buffer = NewBufferFromBytes(data)
+	e.Cursor = NewCursor()
+	e.UndoStack = NewUndoStack()
+	e.Filepath = filepath
+	e.Dirty = false
+
+	return nil
+}
+
+// Save writes the buffer to the current file.
+func (e *Editor) Save() error {
+	if e.Filepath == "" {
+		return ErrNoFilepath
+	}
+
+	err := os.WriteFile(e.Filepath, e.Buffer.Bytes(), 0644)
+	if err != nil {
+		return err
+	}
+
+	e.Dirty = false
+	return nil
+}
+
+// SaveAs writes the buffer to a new file.
+func (e *Editor) SaveAs(filepath string) error {
+	e.Filepath = filepath
+	return e.Save()
+}
+
+// SetSize updates the viewport size.
+func (e *Editor) SetSize(width, height int) {
+	e.Viewport.SetSize(width, height)
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// DeleteSelection deletes the selected text and returns true if there was a selection.
+func (e *Editor) DeleteSelection() bool {
+	if !e.Cursor.HasSelection() {
+		return false
+	}
+
+	start, end := e.Cursor.SelectionRange()
+	startOffset := positionToByteOffset(e.Buffer, start)
+	endOffset := positionToByteOffset(e.Buffer, end)
+
+	// Record for undo
+	deletedText := string(e.Buffer.Slice(startOffset, endOffset))
+	e.UndoStack.Push(&Operation{
+		Type:         OpDelete,
+		Offset:       startOffset,
+		Text:         deletedText,
+		CursorBefore: e.Cursor.Pos(),
+		CursorAfter:  start,
+	})
+
+	e.Buffer.Delete(startOffset, endOffset)
+	e.Cursor.Line = start.Line
+	e.Cursor.Col = start.Col
+	e.Cursor.TargetCol = start.Col
+	e.Cursor.ClearSelection()
+	e.Dirty = true
+
+	return true
+}
+
+// InsertText inserts text at the cursor, replacing any selection.
+func (e *Editor) InsertText(text string) {
+	cursorBefore := e.Cursor.Pos()
+
+	// Delete selection first if any
+	e.DeleteSelection()
+
+	offset := e.Cursor.ByteOffset(e.Buffer)
+
+	// Record for undo
+	e.UndoStack.Push(&Operation{
+		Type:         OpInsert,
+		Offset:       offset,
+		Text:         text,
+		CursorBefore: cursorBefore,
+		CursorAfter:  e.Cursor.Pos(), // Will be updated after insert
+	})
+
+	e.Buffer.InsertString(offset, text)
+
+	// Move cursor past inserted text
+	for _, r := range text {
+		if r == '\n' {
+			e.Cursor.Line++
+			e.Cursor.Col = 0
+		} else {
+			e.Cursor.Col++
+		}
+	}
+	e.Cursor.TargetCol = e.Cursor.Col
+
+	// Update the operation with final cursor position
+	if len(e.UndoStack.undoStack) > 0 {
+		e.UndoStack.undoStack[len(e.UndoStack.undoStack)-1].CursorAfter = e.Cursor.Pos()
+	}
+
+	e.Dirty = true
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// InsertRune inserts a character at the cursor position.
+func (e *Editor) InsertRune(r rune) {
+	e.InsertText(string(r))
+}
+
+// InsertNewline inserts a newline at the cursor position.
+func (e *Editor) InsertNewline() {
+	e.InsertText("\n")
+}
+
+// InsertTab inserts a tab at the cursor position.
+func (e *Editor) InsertTab() {
+	e.InsertText("\t")
+}
+
+// Backspace deletes the character before the cursor or the selection.
+func (e *Editor) Backspace() {
+	if e.DeleteSelection() {
+		e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+		return
+	}
+
+	if e.Cursor.Col == 0 && e.Cursor.Line == 0 {
+		return
+	}
+
+	cursorBefore := e.Cursor.Pos()
+	var deletedText string
+	var offset int
+
+	if e.Cursor.Col == 0 {
+		// Join with previous line
+		prevLineLen := e.Buffer.LineRuneCount(e.Cursor.Line - 1)
+		offset = e.Cursor.ByteOffset(e.Buffer) - 1
+		deletedText = "\n"
+		e.Buffer.Delete(offset, offset+1)
+		e.Cursor.Line--
+		e.Cursor.Col = prevLineLen
+		e.Cursor.TargetCol = e.Cursor.Col
+	} else {
+		// Delete character before cursor
+		byteCol := e.Buffer.RuneColToCol(e.Cursor.Line, e.Cursor.Col)
+		prevByteCol := e.Buffer.RuneColToCol(e.Cursor.Line, e.Cursor.Col-1)
+		runeSize := byteCol - prevByteCol
+		offset = e.Cursor.ByteOffset(e.Buffer) - runeSize
+
+		deletedText = string(e.Buffer.Slice(offset, offset+runeSize))
+		e.Buffer.Delete(offset, offset+runeSize)
+		e.Cursor.Col--
+		e.Cursor.TargetCol = e.Cursor.Col
+	}
+
+	e.UndoStack.Push(&Operation{
+		Type:         OpDelete,
+		Offset:       offset,
+		Text:         deletedText,
+		CursorBefore: cursorBefore,
+		CursorAfter:  e.Cursor.Pos(),
+	})
+
+	e.Dirty = true
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// Delete deletes the character at the cursor position or the selection.
+func (e *Editor) Delete() {
+	if e.DeleteSelection() {
+		return
+	}
+
+	lineLen := e.Buffer.LineRuneCount(e.Cursor.Line)
+	cursorBefore := e.Cursor.Pos()
+	var deletedText string
+	var offset int
+
+	if e.Cursor.Col >= lineLen {
+		// At end of line - join with next line
+		if e.Cursor.Line >= e.Buffer.LineCount()-1 {
+			return
+		}
+		offset = e.Cursor.ByteOffset(e.Buffer)
+		deletedText = "\n"
+		e.Buffer.Delete(offset, offset+1)
+	} else {
+		// Delete character at cursor
+		offset = e.Cursor.ByteOffset(e.Buffer)
+		byteCol := e.Buffer.RuneColToCol(e.Cursor.Line, e.Cursor.Col)
+		nextByteCol := e.Buffer.RuneColToCol(e.Cursor.Line, e.Cursor.Col+1)
+		runeSize := nextByteCol - byteCol
+
+		deletedText = string(e.Buffer.Slice(offset, offset+runeSize))
+		e.Buffer.Delete(offset, offset+runeSize)
+	}
+
+	e.UndoStack.Push(&Operation{
+		Type:         OpDelete,
+		Offset:       offset,
+		Text:         deletedText,
+		CursorBefore: cursorBefore,
+		CursorAfter:  e.Cursor.Pos(),
+	})
+
+	e.Dirty = true
+}
+
+// Undo reverts the last operation.
+func (e *Editor) Undo() {
+	op := e.UndoStack.Undo()
+	if op == nil {
+		return
+	}
+
+	switch op.Type {
+	case OpInsert:
+		// Undo insert = delete
+		e.Buffer.Delete(op.Offset, op.Offset+len(op.Text))
+	case OpDelete:
+		// Undo delete = insert
+		e.Buffer.InsertString(op.Offset, op.Text)
+	}
+
+	e.Cursor.Line = op.CursorBefore.Line
+	e.Cursor.Col = op.CursorBefore.Col
+	e.Cursor.TargetCol = op.CursorBefore.Col
+	e.Cursor.ClearSelection()
+	e.Dirty = true
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// Redo reapplies the last undone operation.
+func (e *Editor) Redo() {
+	op := e.UndoStack.Redo()
+	if op == nil {
+		return
+	}
+
+	switch op.Type {
+	case OpInsert:
+		// Redo insert = insert
+		e.Buffer.InsertString(op.Offset, op.Text)
+	case OpDelete:
+		// Redo delete = delete
+		e.Buffer.Delete(op.Offset, op.Offset+len(op.Text))
+	}
+
+	e.Cursor.Line = op.CursorAfter.Line
+	e.Cursor.Col = op.CursorAfter.Col
+	e.Cursor.TargetCol = op.CursorAfter.Col
+	e.Cursor.ClearSelection()
+	e.Dirty = true
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// Movement with optional selection extension
+
+// MoveCursorLeft moves the cursor left, optionally extending selection.
+func (e *Editor) MoveCursorLeft(extend bool) {
+	if extend && !e.Cursor.HasSelection() {
+		e.Cursor.StartSelection()
+	} else if !extend {
+		e.Cursor.ClearSelection()
+	}
+	e.Cursor.MoveLeft(e.Buffer)
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// MoveCursorRight moves the cursor right, optionally extending selection.
+func (e *Editor) MoveCursorRight(extend bool) {
+	if extend && !e.Cursor.HasSelection() {
+		e.Cursor.StartSelection()
+	} else if !extend {
+		e.Cursor.ClearSelection()
+	}
+	e.Cursor.MoveRight(e.Buffer)
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// MoveCursorUp moves the cursor up, optionally extending selection.
+func (e *Editor) MoveCursorUp(extend bool) {
+	if extend && !e.Cursor.HasSelection() {
+		e.Cursor.StartSelection()
+	} else if !extend {
+		e.Cursor.ClearSelection()
+	}
+	e.Cursor.MoveUp(e.Buffer)
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// MoveCursorDown moves the cursor down, optionally extending selection.
+func (e *Editor) MoveCursorDown(extend bool) {
+	if extend && !e.Cursor.HasSelection() {
+		e.Cursor.StartSelection()
+	} else if !extend {
+		e.Cursor.ClearSelection()
+	}
+	e.Cursor.MoveDown(e.Buffer)
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// MoveCursorToLineStart moves the cursor to line start.
+func (e *Editor) MoveCursorToLineStart(extend bool) {
+	if extend && !e.Cursor.HasSelection() {
+		e.Cursor.StartSelection()
+	} else if !extend {
+		e.Cursor.ClearSelection()
+	}
+	e.Cursor.MoveToLineStart()
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// MoveCursorToLineEnd moves the cursor to line end.
+func (e *Editor) MoveCursorToLineEnd(extend bool) {
+	if extend && !e.Cursor.HasSelection() {
+		e.Cursor.StartSelection()
+	} else if !extend {
+		e.Cursor.ClearSelection()
+	}
+	e.Cursor.MoveToLineEnd(e.Buffer)
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// MoveCursorWordLeft moves the cursor one word left.
+func (e *Editor) MoveCursorWordLeft(extend bool) {
+	if extend && !e.Cursor.HasSelection() {
+		e.Cursor.StartSelection()
+	} else if !extend {
+		e.Cursor.ClearSelection()
+	}
+	e.Cursor.MoveWordLeft(e.Buffer)
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// MoveCursorWordRight moves the cursor one word right.
+func (e *Editor) MoveCursorWordRight(extend bool) {
+	if extend && !e.Cursor.HasSelection() {
+		e.Cursor.StartSelection()
+	} else if !extend {
+		e.Cursor.ClearSelection()
+	}
+	e.Cursor.MoveWordRight(e.Buffer)
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// PageUp moves the cursor and viewport up by a page.
+func (e *Editor) PageUp() {
+	e.Cursor.ClearSelection()
+	e.Viewport.PageUp()
+	if e.Cursor.Line > e.Viewport.BottomLine() {
+		e.Cursor.Line = e.Viewport.BottomLine()
+		e.Cursor.Clamp(e.Buffer)
+	}
+}
+
+// PageDown moves the cursor and viewport down by a page.
+func (e *Editor) PageDown() {
+	e.Cursor.ClearSelection()
+	e.Viewport.PageDown(e.Buffer.LineCount())
+	if e.Cursor.Line < e.Viewport.TopLine {
+		e.Cursor.Line = e.Viewport.TopLine
+		e.Cursor.Clamp(e.Buffer)
+	}
+}
+
+// GoToLine moves the cursor to a specific line (1-indexed for user).
+func (e *Editor) GoToLine(line int) {
+	e.Cursor.ClearSelection()
+	line-- // Convert to 0-indexed
+	if line < 0 {
+		line = 0
+	}
+	if line >= e.Buffer.LineCount() {
+		line = e.Buffer.LineCount() - 1
+	}
+	e.Cursor.Line = line
+	e.Cursor.Col = 0
+	e.Cursor.TargetCol = 0
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// SetCursorFromScreen sets cursor position from screen coordinates.
+// If startSelection is true, starts a new selection. If extend is true, extends existing selection.
+func (e *Editor) SetCursorFromScreen(screenX, screenY, gutterWidth int, startSel, extendSel bool) {
+	if startSel {
+		e.Cursor.ClearSelection()
+		e.Cursor.StartSelection()
+	} else if extendSel {
+		if !e.Cursor.Selection.Active {
+			e.Cursor.StartSelection()
+		}
+	} else {
+		e.Cursor.ClearSelection()
+	}
+
+	// Convert screen Y to buffer line
+	line := e.Viewport.TopLine + screenY
+	if line < 0 {
+		line = 0
+	}
+	if line >= e.Buffer.LineCount() {
+		line = e.Buffer.LineCount() - 1
+	}
+
+	// Convert screen X to buffer column (accounting for gutter)
+	col := screenX - gutterWidth - 1 + e.Viewport.LeftCol
+	if col < 0 {
+		col = 0
+	}
+
+	// Clamp to line length
+	lineLen := e.Buffer.LineRuneCount(line)
+	if col > lineLen {
+		col = lineLen
+	}
+
+	e.Cursor.Line = line
+	e.Cursor.Col = col
+	e.Cursor.TargetCol = col
+}
+
+// SelectAll selects all text in the buffer.
+func (e *Editor) SelectAll() {
+	e.Cursor.Selection.Active = true
+	e.Cursor.Selection.Anchor = Position{Line: 0, Col: 0}
+	e.Cursor.Line = e.Buffer.LineCount() - 1
+	e.Cursor.Col = e.Buffer.LineRuneCount(e.Cursor.Line)
+	e.Cursor.TargetCol = e.Cursor.Col
+}
+
+// GetSelectedText returns the currently selected text.
+func (e *Editor) GetSelectedText() string {
+	return e.Cursor.GetSelectedText(e.Buffer)
+}
