@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/BujorelActimel/caiet/editor"
+	"github.com/BujorelActimel/caiet/input"
 	tea "github.com/charmbracelet/bubbletea"
 )
 
@@ -36,8 +37,11 @@ type Model struct {
 	// message shows temporary status messages
 	message string
 
-	// chordKey tracks if we're in a chord sequence (e.g., after Ctrl+K)
-	chordKey string
+	// keymap for key binding lookup
+	keymap *input.Keymap
+
+	// chordHandler manages chord sequences with timeout
+	chordHandler *input.ChordHandler
 
 	// isDragging tracks mouse drag for selection
 	isDragging bool
@@ -49,6 +53,8 @@ func New() Model {
 		Editor:       editor.New(),
 		statusHeight: 1,
 		mode:         ModeEdit,
+		keymap:       input.NewDefaultKeymap(),
+		chordHandler: input.NewChordHandler(),
 	}
 }
 
@@ -87,6 +93,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		m.Editor.SetSize(m.width, m.height-m.statusHeight)
 		return m, nil
+
+	case input.ChordTimeoutMsg:
+		if m.chordHandler.HandleTimeout(msg) {
+			m.message = ""
+		}
+		return m, nil
 	}
 
 	return m, nil
@@ -98,138 +110,150 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	m.message = ""
 
 	// Handle chord sequences
-	if m.chordKey != "" {
+	if m.chordHandler.IsActive() {
 		return m.handleChord(msg)
 	}
 
-	// Check for shift modifier
-	shift := msg.Alt == false && containsShift(msg)
+	// Look up action from keymap
+	action := m.keymap.Lookup(msg)
 
-	switch msg.Type {
-	case tea.KeyCtrlC:
-		// Ctrl+C without selection = quit, with selection = copy (future)
-		if !m.Editor.Cursor.HasSelection() {
-			return m, tea.Quit
+	// Handle special cases not in keymap
+	if action == input.ActionNone {
+		// Handle rune input
+		if msg.Type == tea.KeyRunes {
+			for _, r := range msg.Runes {
+				m.Editor.InsertRune(r)
+			}
+			return m, nil
 		}
-		// TODO: copy to clipboard
-		return m, nil
-
-	case tea.KeyCtrlQ:
-		return m, tea.Quit
-
-	case tea.KeyCtrlS:
-		return m.save()
-
-	case tea.KeyCtrlO:
-		return m.openFile()
-
-	case tea.KeyCtrlZ:
-		m.Editor.Undo()
-		return m, nil
-
-	case tea.KeyCtrlY:
-		m.Editor.Redo()
-		return m, nil
-
-	case tea.KeyCtrlA:
-		m.Editor.SelectAll()
-		return m, nil
-
-	case tea.KeyCtrlK:
-		// Start chord sequence
-		m.chordKey = "ctrl+k"
-		m.message = "Ctrl+K ..."
-		return m, nil
-
-	case tea.KeyLeft:
-		m.Editor.MoveCursorLeft(shift)
-	case tea.KeyRight:
-		m.Editor.MoveCursorRight(shift)
-	case tea.KeyUp:
-		m.Editor.MoveCursorUp(shift)
-	case tea.KeyDown:
-		m.Editor.MoveCursorDown(shift)
-
-	case tea.KeyShiftLeft:
-		m.Editor.MoveCursorLeft(true)
-	case tea.KeyShiftRight:
-		m.Editor.MoveCursorRight(true)
-	case tea.KeyShiftUp:
-		m.Editor.MoveCursorUp(true)
-	case tea.KeyShiftDown:
-		m.Editor.MoveCursorDown(true)
-
-	case tea.KeyHome:
-		m.Editor.MoveCursorToLineStart(shift)
-	case tea.KeyEnd:
-		m.Editor.MoveCursorToLineEnd(shift)
-	case tea.KeyShiftHome:
-		m.Editor.MoveCursorToLineStart(true)
-	case tea.KeyShiftEnd:
-		m.Editor.MoveCursorToLineEnd(true)
-
-	case tea.KeyPgUp:
-		m.Editor.PageUp()
-	case tea.KeyPgDown:
-		m.Editor.PageDown()
-
-	case tea.KeyEnter:
-		m.Editor.InsertNewline()
-	case tea.KeyTab:
-		m.Editor.InsertTab()
-	case tea.KeyBackspace:
-		m.Editor.Backspace()
-	case tea.KeyDelete:
-		m.Editor.Delete()
-
-	case tea.KeyCtrlLeft:
-		m.Editor.MoveCursorWordLeft(false)
-	case tea.KeyCtrlRight:
-		m.Editor.MoveCursorWordRight(false)
-	case tea.KeyCtrlShiftLeft:
-		m.Editor.MoveCursorWordLeft(true)
-	case tea.KeyCtrlShiftRight:
-		m.Editor.MoveCursorWordRight(true)
-
-	case tea.KeyRunes:
-		for _, r := range msg.Runes {
-			m.Editor.InsertRune(r)
+		if msg.Type == tea.KeySpace {
+			m.Editor.InsertRune(' ')
+			return m, nil
 		}
-
-	case tea.KeySpace:
-		m.Editor.InsertRune(' ')
-
-	case tea.KeyEsc:
-		m.Editor.Cursor.ClearSelection()
-		m.chordKey = ""
+		return m, nil
 	}
 
-	return m, nil
-}
-
-// containsShift checks if shift modifier is present.
-func containsShift(msg tea.KeyMsg) bool {
-	return msg.String() != "" && len(msg.String()) > 0 && msg.String()[0] >= 'A' && msg.String()[0] <= 'Z'
+	return m.dispatchAction(action)
 }
 
 // handleChord processes the second key in a chord sequence.
 func (m Model) handleChord(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	chord := m.chordKey
-	m.chordKey = ""
+	prefix := m.chordHandler.Prefix()
+	m.chordHandler.Clear()
 	m.message = ""
 
-	if chord == "ctrl+k" {
-		switch msg.Type {
-		case tea.KeyCtrlO:
-			// Ctrl+K, Ctrl+O - Open folder
-			return m.openFolder()
-		case tea.KeyCtrlK:
-			// Ctrl+K, Ctrl+K - could be used for something else
-			return m, nil
-		}
+	action := m.keymap.LookupChord(prefix, msg)
+	if action == input.ActionNone {
+		return m, nil
 	}
 
-	// Unknown chord - ignore
+	return m.dispatchAction(action)
+}
+
+// dispatchAction routes an action to the appropriate editor method.
+func (m Model) dispatchAction(action input.Action) (tea.Model, tea.Cmd) {
+	switch action {
+	// File operations
+	case input.ActionSave:
+		return m.save()
+	case input.ActionOpen:
+		return m.openFile()
+	case input.ActionOpenFolder:
+		return m.openFolder()
+	case input.ActionQuit:
+		return m, tea.Quit
+	case input.ActionClose:
+		return m, tea.Quit
+
+	// Undo/Redo
+	case input.ActionUndo:
+		m.Editor.Undo()
+	case input.ActionRedo:
+		m.Editor.Redo()
+
+	// Clipboard
+	case input.ActionCut:
+		m.Editor.Cut()
+	case input.ActionCopy:
+		m.Editor.Copy()
+	case input.ActionPaste:
+		m.Editor.Paste()
+
+	// Line operations
+	case input.ActionDeleteLine:
+		m.Editor.DeleteLine()
+	case input.ActionMoveLineUp:
+		m.Editor.MoveLineUp()
+	case input.ActionMoveLineDown:
+		m.Editor.MoveLineDown()
+	case input.ActionToggleComment:
+		m.Editor.ToggleComment()
+
+	// Selection
+	case input.ActionSelectAll:
+		m.Editor.SelectAll()
+
+	// Movement (without selection)
+	case input.ActionMoveLeft:
+		m.Editor.MoveCursorLeft(false)
+	case input.ActionMoveRight:
+		m.Editor.MoveCursorRight(false)
+	case input.ActionMoveUp:
+		m.Editor.MoveCursorUp(false)
+	case input.ActionMoveDown:
+		m.Editor.MoveCursorDown(false)
+	case input.ActionMoveWordLeft:
+		m.Editor.MoveCursorWordLeft(false)
+	case input.ActionMoveWordRight:
+		m.Editor.MoveCursorWordRight(false)
+	case input.ActionMoveLineStart:
+		m.Editor.MoveCursorToLineStart(false)
+	case input.ActionMoveLineEnd:
+		m.Editor.MoveCursorToLineEnd(false)
+	case input.ActionPageUp:
+		m.Editor.PageUp()
+	case input.ActionPageDown:
+		m.Editor.PageDown()
+
+	// Movement (with selection)
+	case input.ActionSelectLeft:
+		m.Editor.MoveCursorLeft(true)
+	case input.ActionSelectRight:
+		m.Editor.MoveCursorRight(true)
+	case input.ActionSelectUp:
+		m.Editor.MoveCursorUp(true)
+	case input.ActionSelectDown:
+		m.Editor.MoveCursorDown(true)
+	case input.ActionSelectWordLeft:
+		m.Editor.MoveCursorWordLeft(true)
+	case input.ActionSelectWordRight:
+		m.Editor.MoveCursorWordRight(true)
+	case input.ActionSelectLineStart:
+		m.Editor.MoveCursorToLineStart(true)
+	case input.ActionSelectLineEnd:
+		m.Editor.MoveCursorToLineEnd(true)
+
+	// Text input
+	case input.ActionInsertNewline:
+		m.Editor.InsertNewline()
+	case input.ActionInsertTab:
+		m.Editor.InsertTab()
+	case input.ActionBackspace:
+		m.Editor.Backspace()
+	case input.ActionDelete:
+		m.Editor.Delete()
+
+	// UI
+	case input.ActionEscape:
+		m.Editor.Cursor.ClearSelection()
+		m.chordHandler.Clear()
+
+	// Chord starters
+	case input.ActionChordCtrlK:
+		m.message = "Ctrl+K ..."
+		return m, m.chordHandler.StartChord(input.ChordPrefix(action))
+	}
+
 	return m, nil
 }
 
@@ -243,12 +267,21 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 	gutterWidth := GutterWidth(m.Editor.Buffer.LineCount())
 
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		m.Editor.Viewport.ScrollUp(3)
+		return m, nil
+	case tea.MouseButtonWheelDown:
+		m.Editor.Viewport.ScrollDown(3, m.Editor.Buffer.LineCount())
+		return m, nil
+	}
+
 	switch msg.Action {
 	case tea.MouseActionPress:
 		if msg.Button == tea.MouseButtonLeft {
 			m.isDragging = true
-			// Start selection on click
-			m.Editor.SetCursorFromScreen(msg.X, msg.Y, gutterWidth, true, false)
+			// Move cursor on click, selection starts on drag
+			m.Editor.SetCursorFromScreen(msg.X, msg.Y, gutterWidth, false, false)
 		}
 
 	case tea.MouseActionRelease:

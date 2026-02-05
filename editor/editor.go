@@ -3,6 +3,8 @@ package editor
 import (
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 )
 
 // ErrNoFilepath is returned when trying to save without a filepath.
@@ -14,6 +16,7 @@ type Editor struct {
 	Cursor    *Cursor
 	Viewport  *Viewport
 	UndoStack *UndoStack
+	Clipboard *Clipboard
 
 	// File info
 	Filepath string
@@ -27,6 +30,7 @@ func New() *Editor {
 		Cursor:    NewCursor(),
 		Viewport:  NewViewport(80, 24),
 		UndoStack: NewUndoStack(),
+		Clipboard: NewClipboard(),
 		Dirty:     false,
 	}
 }
@@ -485,4 +489,266 @@ func (e *Editor) SelectAll() {
 // GetSelectedText returns the currently selected text.
 func (e *Editor) GetSelectedText() string {
 	return e.Cursor.GetSelectedText(e.Buffer)
+}
+
+// Copy copies the selection (or current line if no selection) to clipboard.
+func (e *Editor) Copy() {
+	var text string
+	if e.Cursor.HasSelection() {
+		text = e.GetSelectedText()
+	} else {
+		// Copy entire line including newline
+		text = e.Buffer.LineString(e.Cursor.Line)
+		if e.Cursor.Line < e.Buffer.LineCount()-1 {
+			text += "\n"
+		}
+	}
+	e.Clipboard.Set(text)
+}
+
+// Cut copies the selection (or current line) to clipboard and deletes it.
+func (e *Editor) Cut() {
+	if e.Cursor.HasSelection() {
+		e.Copy()
+		e.DeleteSelection()
+	} else {
+		// Cut entire line
+		e.Copy()
+		e.DeleteLine()
+	}
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// Paste inserts clipboard content at cursor position.
+func (e *Editor) Paste() {
+	text := e.Clipboard.Get()
+	if text == "" {
+		return
+	}
+	e.InsertText(text)
+}
+
+// DeleteLine deletes the current line (Ctrl+Shift+K).
+func (e *Editor) DeleteLine() {
+	lineCount := e.Buffer.LineCount()
+	if lineCount == 0 {
+		return
+	}
+
+	cursorBefore := e.Cursor.Pos()
+	lineStart, lineEnd := e.Buffer.LineRange(e.Cursor.Line)
+	if lineStart < 0 {
+		return
+	}
+
+	var deleteStart, deleteEnd int
+	var deletedText string
+
+	if e.Cursor.Line < lineCount-1 {
+		// Not last line: delete line including newline
+		deleteStart = lineStart
+		deleteEnd = lineEnd + 1
+		deletedText = string(e.Buffer.Slice(deleteStart, deleteEnd))
+	} else if e.Cursor.Line > 0 {
+		// Last line with previous lines: delete including previous newline
+		deleteStart = lineStart - 1
+		deleteEnd = lineEnd
+		deletedText = string(e.Buffer.Slice(deleteStart, deleteEnd))
+		e.Cursor.Line--
+	} else {
+		// Only line: clear it
+		deleteStart = lineStart
+		deleteEnd = lineEnd
+		deletedText = string(e.Buffer.Slice(deleteStart, deleteEnd))
+	}
+
+	e.UndoStack.Push(&Operation{
+		Type:         OpDelete,
+		Offset:       deleteStart,
+		Text:         deletedText,
+		CursorBefore: cursorBefore,
+		CursorAfter:  e.Cursor.Pos(),
+	})
+
+	e.Buffer.Delete(deleteStart, deleteEnd)
+	e.Cursor.Col = 0
+	e.Cursor.TargetCol = 0
+	e.Cursor.Clamp(e.Buffer)
+	e.Dirty = true
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// MoveLineUp swaps the current line with the line above (Alt+Up).
+func (e *Editor) MoveLineUp() {
+	if e.Cursor.Line == 0 {
+		return
+	}
+
+	cursorBefore := e.Cursor.Pos()
+	currentLine := e.Buffer.LineString(e.Cursor.Line)
+	prevLine := e.Buffer.LineString(e.Cursor.Line - 1)
+
+	// Get byte positions
+	prevStart, _ := e.Buffer.LineRange(e.Cursor.Line - 1)
+	_, currentEnd := e.Buffer.LineRange(e.Cursor.Line)
+
+	// Include newline after current line if not last line
+	endPos := currentEnd
+	if e.Cursor.Line < e.Buffer.LineCount()-1 {
+		endPos++
+	}
+
+	// Build new content: currentLine\nprevLine
+	var newContent string
+	if e.Cursor.Line < e.Buffer.LineCount()-1 {
+		newContent = currentLine + "\n" + prevLine + "\n"
+	} else {
+		newContent = currentLine + "\n" + prevLine
+	}
+
+	oldContent := string(e.Buffer.Slice(prevStart, endPos))
+
+	e.UndoStack.Push(&Operation{
+		Type:         OpDelete,
+		Offset:       prevStart,
+		Text:         oldContent,
+		CursorBefore: cursorBefore,
+		CursorAfter:  Position{Line: e.Cursor.Line - 1, Col: e.Cursor.Col},
+	})
+
+	e.Buffer.Delete(prevStart, endPos)
+	e.Buffer.InsertString(prevStart, newContent)
+
+	e.Cursor.Line--
+	e.Cursor.Clamp(e.Buffer)
+	e.Dirty = true
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// MoveLineDown swaps the current line with the line below (Alt+Down).
+func (e *Editor) MoveLineDown() {
+	if e.Cursor.Line >= e.Buffer.LineCount()-1 {
+		return
+	}
+
+	cursorBefore := e.Cursor.Pos()
+	currentLine := e.Buffer.LineString(e.Cursor.Line)
+	nextLine := e.Buffer.LineString(e.Cursor.Line + 1)
+
+	// Get byte positions
+	currentStart, _ := e.Buffer.LineRange(e.Cursor.Line)
+	_, nextEnd := e.Buffer.LineRange(e.Cursor.Line + 1)
+
+	// Include newline after next line if not last line
+	endPos := nextEnd
+	if e.Cursor.Line+1 < e.Buffer.LineCount()-1 {
+		endPos++
+	}
+
+	// Build new content: nextLine\ncurrentLine
+	var newContent string
+	if e.Cursor.Line+1 < e.Buffer.LineCount()-1 {
+		newContent = nextLine + "\n" + currentLine + "\n"
+	} else {
+		newContent = nextLine + "\n" + currentLine
+	}
+
+	oldContent := string(e.Buffer.Slice(currentStart, endPos))
+
+	e.UndoStack.Push(&Operation{
+		Type:         OpDelete,
+		Offset:       currentStart,
+		Text:         oldContent,
+		CursorBefore: cursorBefore,
+		CursorAfter:  Position{Line: e.Cursor.Line + 1, Col: e.Cursor.Col},
+	})
+
+	e.Buffer.Delete(currentStart, endPos)
+	e.Buffer.InsertString(currentStart, newContent)
+
+	e.Cursor.Line++
+	e.Cursor.Clamp(e.Buffer)
+	e.Dirty = true
+	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
+}
+
+// ToggleComment toggles line comment for the current line (Ctrl+/).
+func (e *Editor) ToggleComment() {
+	prefix := e.getCommentPrefix()
+	if prefix == "" {
+		return
+	}
+
+	cursorBefore := e.Cursor.Pos()
+	line := e.Buffer.LineString(e.Cursor.Line)
+	lineStart, lineEnd := e.Buffer.LineRange(e.Cursor.Line)
+
+	trimmed := strings.TrimLeft(line, " \t")
+	indent := line[:len(line)-len(trimmed)]
+
+	if strings.HasPrefix(trimmed, prefix) {
+		// Remove comment
+		uncommented := strings.TrimPrefix(trimmed, prefix)
+		// Remove single space after comment prefix if present
+		if strings.HasPrefix(uncommented, " ") {
+			uncommented = uncommented[1:]
+		}
+		newLine := indent + uncommented
+
+		e.UndoStack.Push(&Operation{
+			Type:         OpDelete,
+			Offset:       lineStart,
+			Text:         line,
+			CursorBefore: cursorBefore,
+			CursorAfter:  e.Cursor.Pos(),
+		})
+
+		e.Buffer.Delete(lineStart, lineEnd)
+		e.Buffer.InsertString(lineStart, newLine)
+	} else {
+		// Add comment
+		newLine := indent + prefix + " " + trimmed
+
+		e.UndoStack.Push(&Operation{
+			Type:         OpDelete,
+			Offset:       lineStart,
+			Text:         line,
+			CursorBefore: cursorBefore,
+			CursorAfter:  e.Cursor.Pos(),
+		})
+
+		e.Buffer.Delete(lineStart, lineEnd)
+		e.Buffer.InsertString(lineStart, newLine)
+	}
+
+	e.Dirty = true
+}
+
+// getCommentPrefix returns the line comment prefix for the current file type.
+func (e *Editor) getCommentPrefix() string {
+	if e.Filepath == "" {
+		return "//"
+	}
+
+	ext := strings.ToLower(filepath.Ext(e.Filepath))
+	switch ext {
+	case ".go", ".c", ".cpp", ".cc", ".h", ".hpp", ".java", ".js", ".ts", ".tsx", ".jsx", ".rs", ".swift", ".kt", ".scala", ".cs":
+		return "//"
+	case ".py", ".rb", ".sh", ".bash", ".zsh", ".yaml", ".yml", ".toml", ".pl", ".r":
+		return "#"
+	case ".lua", ".hs":
+		return "--"
+	case ".vim":
+		return "\""
+	case ".lisp", ".clj", ".scm":
+		return ";"
+	case ".sql":
+		return "--"
+	case ".html", ".xml":
+		return "" // Block comments only
+	case ".css":
+		return "" // Block comments only
+	default:
+		return "//"
+	}
 }
