@@ -12,11 +12,12 @@ var ErrNoFilepath = errors.New("no filepath set")
 
 // Editor coordinates the buffer, cursor, and viewport.
 type Editor struct {
-	Buffer    *Buffer
-	Cursor    *Cursor
-	Viewport  *Viewport
-	UndoStack *UndoStack
-	Clipboard *Clipboard
+	Buffer      *Buffer
+	Cursor      *Cursor
+	Viewport    *Viewport
+	UndoStack   *UndoStack
+	Clipboard   *Clipboard
+	Highlighter *Highlighter
 
 	// File info
 	Filepath string
@@ -26,27 +27,29 @@ type Editor struct {
 // New creates a new editor instance.
 func New() *Editor {
 	return &Editor{
-		Buffer:    NewBuffer(),
-		Cursor:    NewCursor(),
-		Viewport:  NewViewport(80, 24),
-		UndoStack: NewUndoStack(),
-		Clipboard: NewClipboard(),
-		Dirty:     false,
+		Buffer:      NewBuffer(),
+		Cursor:      NewCursor(),
+		Viewport:    NewViewport(80, 24),
+		UndoStack:   NewUndoStack(),
+		Clipboard:   NewClipboard(),
+		Highlighter: NewHighlighter(),
+		Dirty:       false,
 	}
 }
 
 // OpenFile loads a file into the editor. If the file doesn't exist,
 // creates an empty buffer with the filepath set (file created on save).
-func (e *Editor) OpenFile(filepath string) error {
-	data, err := os.ReadFile(filepath)
+func (e *Editor) OpenFile(fpath string) error {
+	data, err := os.ReadFile(fpath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			// File doesn't exist - create empty buffer with path set
 			e.Buffer = NewBuffer()
 			e.Cursor = NewCursor()
 			e.UndoStack = NewUndoStack()
-			e.Filepath = filepath
+			e.Filepath = fpath
 			e.Dirty = true
+			e.setupHighlighting()
 			return nil
 		}
 		return err
@@ -55,10 +58,22 @@ func (e *Editor) OpenFile(filepath string) error {
 	e.Buffer = NewBufferFromBytes(data)
 	e.Cursor = NewCursor()
 	e.UndoStack = NewUndoStack()
-	e.Filepath = filepath
+	e.Filepath = fpath
 	e.Dirty = false
+	e.setupHighlighting()
 
 	return nil
+}
+
+// setupHighlighting initializes syntax highlighting based on file extension.
+func (e *Editor) setupHighlighting() {
+	if e.Filepath == "" {
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(e.Filepath))
+	if e.Highlighter.SetLanguage(ext) {
+		e.Highlighter.Parse(e.Buffer.Bytes())
+	}
 }
 
 // Save writes the buffer to the current file.
@@ -114,6 +129,7 @@ func (e *Editor) DeleteSelection() bool {
 	e.Cursor.TargetCol = start.Col
 	e.Cursor.ClearSelection()
 	e.Dirty = true
+	e.notifyHighlighter(startOffset, endOffset, startOffset)
 
 	return true
 }
@@ -155,6 +171,7 @@ func (e *Editor) InsertText(text string) {
 	}
 
 	e.Dirty = true
+	e.notifyHighlighter(offset, offset, offset+len(text))
 	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
 }
 
@@ -219,6 +236,7 @@ func (e *Editor) Backspace() {
 	})
 
 	e.Dirty = true
+	e.notifyHighlighter(offset, offset+len(deletedText), offset)
 	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
 }
 
@@ -261,6 +279,7 @@ func (e *Editor) Delete() {
 	})
 
 	e.Dirty = true
+	e.notifyHighlighter(offset, offset+len(deletedText), offset)
 }
 
 // Undo reverts the last operation.
@@ -274,9 +293,11 @@ func (e *Editor) Undo() {
 	case OpInsert:
 		// Undo insert = delete
 		e.Buffer.Delete(op.Offset, op.Offset+len(op.Text))
+		e.notifyHighlighter(op.Offset, op.Offset+len(op.Text), op.Offset)
 	case OpDelete:
 		// Undo delete = insert
 		e.Buffer.InsertString(op.Offset, op.Text)
+		e.notifyHighlighter(op.Offset, op.Offset, op.Offset+len(op.Text))
 	}
 
 	e.Cursor.Line = op.CursorBefore.Line
@@ -298,9 +319,11 @@ func (e *Editor) Redo() {
 	case OpInsert:
 		// Redo insert = insert
 		e.Buffer.InsertString(op.Offset, op.Text)
+		e.notifyHighlighter(op.Offset, op.Offset, op.Offset+len(op.Text))
 	case OpDelete:
 		// Redo delete = delete
 		e.Buffer.Delete(op.Offset, op.Offset+len(op.Text))
+		e.notifyHighlighter(op.Offset, op.Offset+len(op.Text), op.Offset)
 	}
 
 	e.Cursor.Line = op.CursorAfter.Line
@@ -460,21 +483,36 @@ func (e *Editor) SetCursorFromScreen(screenX, screenY, gutterWidth int, startSel
 		line = e.Buffer.LineCount() - 1
 	}
 
-	// Convert screen X to buffer column (accounting for gutter)
-	col := screenX - gutterWidth - 1 + e.Viewport.LeftCol
-	if col < 0 {
-		col = 0
+	// Convert screen X to display column (accounting for gutter and scroll)
+	displayCol := screenX - gutterWidth - 1 + e.Viewport.LeftCol
+	if displayCol < 0 {
+		displayCol = 0
 	}
 
-	// Clamp to line length
-	lineLen := e.Buffer.LineRuneCount(line)
-	if col > lineLen {
-		col = lineLen
+	// Convert display column to rune column (accounting for tab expansion)
+	lineContent := e.Buffer.LineString(line)
+	lineRunes := []rune(lineContent)
+
+	runeCol := 0
+	currentDisplayCol := 0
+
+	for _, r := range lineRunes {
+		if currentDisplayCol >= displayCol {
+			break
+		}
+		if r == '\t' {
+			// Tab expands to next multiple of 4
+			tabWidth := 4 - (currentDisplayCol % 4)
+			currentDisplayCol += tabWidth
+		} else {
+			currentDisplayCol++
+		}
+		runeCol++
 	}
 
 	e.Cursor.Line = line
-	e.Cursor.Col = col
-	e.Cursor.TargetCol = col
+	e.Cursor.Col = runeCol
+	e.Cursor.TargetCol = runeCol
 }
 
 // SelectAll selects all text in the buffer.
@@ -575,6 +613,7 @@ func (e *Editor) DeleteLine() {
 	e.Cursor.TargetCol = 0
 	e.Cursor.Clamp(e.Buffer)
 	e.Dirty = true
+	e.notifyHighlighter(deleteStart, deleteEnd, deleteStart)
 	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
 }
 
@@ -622,6 +661,7 @@ func (e *Editor) MoveLineUp() {
 	e.Cursor.Line--
 	e.Cursor.Clamp(e.Buffer)
 	e.Dirty = true
+	e.notifyHighlighter(prevStart, endPos, prevStart+len(newContent))
 	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
 }
 
@@ -669,6 +709,7 @@ func (e *Editor) MoveLineDown() {
 	e.Cursor.Line++
 	e.Cursor.Clamp(e.Buffer)
 	e.Dirty = true
+	e.notifyHighlighter(currentStart, endPos, currentStart+len(newContent))
 	e.Viewport.ScrollToCursor(e.Cursor, e.Buffer)
 }
 
@@ -705,6 +746,7 @@ func (e *Editor) ToggleComment() {
 
 		e.Buffer.Delete(lineStart, lineEnd)
 		e.Buffer.InsertString(lineStart, newLine)
+		e.notifyHighlighter(lineStart, lineEnd, lineStart+len(newLine))
 	} else {
 		// Add comment
 		newLine := indent + prefix + " " + trimmed
@@ -719,9 +761,29 @@ func (e *Editor) ToggleComment() {
 
 		e.Buffer.Delete(lineStart, lineEnd)
 		e.Buffer.InsertString(lineStart, newLine)
+		e.notifyHighlighter(lineStart, lineEnd, lineStart+len(newLine))
 	}
 
 	e.Dirty = true
+}
+
+// notifyHighlighter updates the highlighter after buffer changes.
+func (e *Editor) notifyHighlighter(startByte, oldEndByte, newEndByte int) {
+	if !e.Highlighter.HasLanguage() {
+		return
+	}
+
+	startLine, startCol := e.Buffer.PosToLineCol(startByte)
+	oldEndLine, oldEndCol := e.Buffer.PosToLineCol(oldEndByte)
+	newEndLine, newEndCol := e.Buffer.PosToLineCol(newEndByte)
+
+	e.Highlighter.ApplyEdit(
+		startByte, oldEndByte, newEndByte,
+		startLine, startCol,
+		oldEndLine, oldEndCol,
+		newEndLine, newEndCol,
+	)
+	e.Highlighter.Reparse(e.Buffer.Bytes())
 }
 
 // getCommentPrefix returns the line comment prefix for the current file type.

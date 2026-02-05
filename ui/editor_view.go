@@ -39,7 +39,7 @@ func GutterWidth(lineCount int) int {
 	return len(fmt.Sprintf("%d", lineCount)) + 1
 }
 
-// renderEditor renders the editor buffer with line numbers.
+// renderEditor renders the editor buffer with line numbers and syntax highlighting.
 func renderEditor(e *editor.Editor, width, height int) string {
 	var lines []string
 
@@ -77,6 +77,12 @@ func renderEditor(e *editor.Editor, width, height int) string {
 		lineRunes := []rune(lineContent)
 		lineLen := len(lineRunes)
 
+		// Get syntax highlight spans for this line
+		var spans []editor.Span
+		if e.Highlighter.HasLanguage() {
+			spans = e.Highlighter.GetLineSpans(i, lineContent)
+		}
+
 		// Calculate selection range for this line
 		var lineSelStart, lineSelEnd int = -1, -1
 		if hasSelection {
@@ -102,76 +108,109 @@ func renderEditor(e *editor.Editor, width, height int) string {
 				lineSelStart -= scrollOffset
 				lineSelEnd -= scrollOffset
 			}
+		}
+
+		// Build token map for syntax highlighting (before scroll/truncate)
+		tokenMap := make([]editor.TokenType, lineLen)
+		for _, span := range spans {
+			for col := span.StartCol; col < span.EndCol && col < lineLen; col++ {
+				tokenMap[col] = span.Token
+			}
+		}
+
+		// Apply scroll to lineRunes
+		visibleRunes := lineRunes
+		visibleTokens := tokenMap
+		if scrollOffset > 0 {
 			if scrollOffset < lineLen {
-				lineRunes = lineRunes[scrollOffset:]
+				visibleRunes = lineRunes[scrollOffset:]
+				visibleTokens = tokenMap[scrollOffset:]
 			} else {
-				lineRunes = []rune{}
+				visibleRunes = []rune{}
+				visibleTokens = []editor.TokenType{}
 			}
 		}
 
 		// Truncate to fit width
-		if len(lineRunes) > textWidth {
-			lineRunes = lineRunes[:textWidth]
+		if len(visibleRunes) > textWidth {
+			visibleRunes = visibleRunes[:textWidth]
+			visibleTokens = visibleTokens[:textWidth]
 		}
 
-		// Handle tabs - expand to spaces (and adjust selection)
-		var displayRunes []rune
-		var selectionMap []bool // true if this display position is selected
-		runeCol := 0
-		for srcIdx, r := range lineRunes {
+		// Handle tabs - expand to spaces (and track selection + tokens)
+		// Also track cursor display position (cursor.Col is in runes, we need display col)
+		type displayChar struct {
+			r        rune
+			selected bool
+			token    editor.TokenType
+		}
+		var displayChars []displayChar
+		displayCol := 0
+		cursorDisplayCol := -1
+
+		// Calculate cursor's rune position relative to visible area
+		cursorRuneCol := -1
+		if screenY == cursorY && cursorX >= 0 {
+			// cursorX is cursor.Col - LeftCol (rune-based, scroll-adjusted)
+			cursorRuneCol = cursorX
+		}
+
+		for srcIdx, r := range visibleRunes {
 			actualCol := srcIdx + scrollOffset
 			isSelected := lineSelStart >= 0 && actualCol >= lineSelStart && actualCol < lineSelEnd
+			token := editor.TokenNone
+			if srcIdx < len(visibleTokens) {
+				token = visibleTokens[srcIdx]
+			}
+
+			// Check if cursor is at this rune position
+			if srcIdx == cursorRuneCol {
+				cursorDisplayCol = displayCol
+			}
 
 			if r == '\t' {
-				spaces := 4 - (runeCol % 4)
+				spaces := 4 - (displayCol % 4)
 				for j := 0; j < spaces; j++ {
-					displayRunes = append(displayRunes, ' ')
-					selectionMap = append(selectionMap, isSelected)
-					runeCol++
+					displayChars = append(displayChars, displayChar{' ', isSelected, token})
+					displayCol++
 				}
 			} else {
-				displayRunes = append(displayRunes, r)
-				selectionMap = append(selectionMap, isSelected)
-				runeCol++
+				displayChars = append(displayChars, displayChar{r, isSelected, token})
+				displayCol++
 			}
 		}
 
-		// Build the display line with selection highlighting
+		// Handle cursor at end of line
+		if cursorRuneCol >= len(visibleRunes) {
+			cursorDisplayCol = displayCol
+		}
+
+		// Build the display line with syntax highlighting, selection, and cursor
 		var displayLine strings.Builder
-		inSelection := false
-		var selectionBuf strings.Builder
 
-		flushSelection := func() {
-			if selectionBuf.Len() > 0 {
-				displayLine.WriteString(selectionStyle.Render(selectionBuf.String()))
-				selectionBuf.Reset()
-			}
-		}
+		for idx, dc := range displayChars {
+			isCursor := idx == cursorDisplayCol
+			charStr := string(dc.r)
 
-		for idx, r := range displayRunes {
-			isSelected := idx < len(selectionMap) && selectionMap[idx]
-
-			if isSelected != inSelection {
-				if inSelection {
-					flushSelection()
-				}
-				inSelection = isSelected
-			}
-
-			if inSelection {
-				selectionBuf.WriteRune(r)
+			if isCursor {
+				// Cursor takes priority - render with reverse video
+				displayLine.WriteString(cursorStyle.Render(charStr))
+			} else if dc.selected {
+				displayLine.WriteString(selectionStyle.Render(charStr))
+			} else if dc.token != editor.TokenNone {
+				style := editor.GetTokenStyle(dc.token)
+				displayLine.WriteString(style.Render(charStr))
 			} else {
-				displayLine.WriteRune(r)
+				displayLine.WriteString(charStr)
 			}
 		}
-		flushSelection()
+
+		// Handle cursor at end of line
+		if cursorDisplayCol >= len(displayChars) {
+			displayLine.WriteString(cursorStyle.Render(" "))
+		}
 
 		displayStr := displayLine.String()
-
-		// Insert cursor if on this line (after selection rendering)
-		if screenY == cursorY && cursorX >= 0 {
-			displayStr = insertCursorWithSelection(displayStr, cursorX, hasSelection)
-		}
 
 		// Pad line to full width
 		displayLen := utf8.RuneCountInString(stripAnsi(displayStr))
