@@ -61,6 +61,7 @@ const (
 
 	// UI
 	ActionEscape
+	ActionToggleTreeView
 
 	// Buffer management
 	ActionNewBuffer
@@ -113,8 +114,9 @@ func (a Action) String() string {
 		ActionInsertTab:      "InsertTab",
 		ActionBackspace:      "Backspace",
 		ActionDelete:         "Delete",
-		ActionEscape:         "Escape",
-		ActionNewBuffer:      "NewBuffer",
+		ActionEscape:          "Escape",
+		ActionToggleTreeView:  "ToggleTreeView",
+		ActionNewBuffer:       "NewBuffer",
 		ActionNextBuffer:     "NextBuffer",
 		ActionPrevBuffer:     "PrevBuffer",
 		ActionCloseBuffer:    "CloseBuffer",

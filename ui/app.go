@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/BujorelActimel/caiet/editor"
 	"github.com/BujorelActimel/caiet/input"
@@ -35,6 +36,15 @@ type Model struct {
 
 	// fileDialog is the current file dialog (open/save)
 	fileDialog *FileDialog
+
+	// treeView is the file tree sidebar
+	treeView *TreeView
+
+	// treeOpen controls whether the tree view is visible
+	treeOpen bool
+
+	// treeFocused indicates if tree has keyboard focus
+	treeFocused bool
 
 	// message shows temporary status messages
 	message string
@@ -87,6 +97,23 @@ func (m *Model) HasBuffers() bool {
 	return len(m.buffers) > 0
 }
 
+// treeWidth returns the width of the tree view sidebar.
+func (m *Model) treeWidth() int {
+	if !m.treeOpen || m.treeView == nil {
+		return 0
+	}
+	return TreeDefaultWidth
+}
+
+// editorWidth returns the available width for the editor.
+func (m *Model) editorWidth() int {
+	treeW := m.treeWidth()
+	if treeW > 0 {
+		return m.width - treeW - 1 // -1 for border
+	}
+	return m.width
+}
+
 // Init implements tea.Model.
 func (m Model) Init() tea.Cmd {
 	return nil
@@ -102,7 +129,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 
 	case tea.MouseMsg:
-		if m.mode == ModeEdit && m.HasBuffers() {
+		if m.mode == ModeEdit {
 			return m.handleMouse(msg)
 		}
 		return m, nil
@@ -112,8 +139,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		// Update size for all buffers (account for tab bar + status bar)
 		editorHeight := m.height - m.statusHeight - 1 // -1 for tab bar
+		editorWidth := m.editorWidth()
 		for _, ed := range m.buffers {
-			ed.SetSize(m.width, editorHeight)
+			ed.SetSize(editorWidth, editorHeight)
+		}
+		// Update tree view size
+		if m.treeView != nil {
+			m.treeView.SetSize(m.treeWidth(), m.height)
 		}
 		return m, nil
 
@@ -139,6 +171,16 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// Look up action from keymap
 	action := m.keymap.Lookup(msg)
+
+	// Toggle tree view (works regardless of focus)
+	if action == input.ActionToggleTreeView {
+		return m.toggleTreeView()
+	}
+
+	// If tree is focused, handle tree-specific keys
+	if m.treeFocused && m.treeOpen && m.treeView != nil {
+		return m.handleTreeKey(msg, action)
+	}
 
 	// If no buffers, only allow certain actions
 	if !m.HasBuffers() {
@@ -377,9 +419,6 @@ func (m Model) dispatchAction(action input.Action) (tea.Model, tea.Cmd) {
 // handleMouse processes mouse input.
 func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	ed := m.Editor()
-	if ed == nil {
-		return m, nil
-	}
 
 	// Tab bar is at Y=0
 	if msg.Y == 0 {
@@ -387,6 +426,16 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
 			return m.handleTabBarClick(msg.X)
 		}
+		return m, nil
+	}
+
+	// Check if click is in tree view area
+	treeW := m.treeWidth()
+	if treeW > 0 && msg.X < treeW {
+		return m.handleTreeMouse(msg)
+	}
+
+	if ed == nil {
 		return m, nil
 	}
 
@@ -398,6 +447,12 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 	// Adjust Y for tab bar offset
 	adjustedY := msg.Y - 1
+
+	// Adjust X for tree view
+	adjustedX := msg.X - treeW
+	if treeW > 0 {
+		adjustedX-- // Account for border
+	}
 
 	gutterWidth := GutterWidth(ed.Buffer.LineCount())
 
@@ -414,8 +469,13 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	case tea.MouseActionPress:
 		if msg.Button == tea.MouseButtonLeft {
 			m.isDragging = true
+			// Move focus to editor
+			m.treeFocused = false
+			if m.treeView != nil {
+				m.treeView.Focused = false
+			}
 			// Move cursor on click, selection starts on drag
-			ed.SetCursorFromScreen(msg.X, adjustedY, gutterWidth, false, false)
+			ed.SetCursorFromScreen(adjustedX, adjustedY, gutterWidth, false, false)
 		}
 
 	case tea.MouseActionRelease:
@@ -424,8 +484,175 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	case tea.MouseActionMotion:
 		if m.isDragging {
 			// Extend selection while dragging
-			ed.SetCursorFromScreen(msg.X, adjustedY, gutterWidth, false, true)
+			ed.SetCursorFromScreen(adjustedX, adjustedY, gutterWidth, false, true)
 		}
+	}
+
+	return m, nil
+}
+
+// handleTreeMouse handles mouse input in the tree view.
+func (m Model) handleTreeMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.treeView == nil {
+		return m, nil
+	}
+
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		if m.treeView.Scroll > 0 {
+			m.treeView.Scroll--
+		}
+		return m, nil
+	case tea.MouseButtonWheelDown:
+		entries := m.treeView.Entries()
+		maxScroll := len(entries) - (m.height - 1)
+		if maxScroll < 0 {
+			maxScroll = 0
+		}
+		if m.treeView.Scroll < maxScroll {
+			m.treeView.Scroll++
+		}
+		return m, nil
+	}
+
+	if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+		// Focus tree
+		m.treeFocused = true
+		m.treeView.Focused = true
+
+		// Calculate which entry was clicked (Y=0 is header, skip it)
+		if msg.Y == 0 {
+			return m, nil
+		}
+		clickedIdx := m.treeView.Scroll + msg.Y - 1
+		entries := m.treeView.Entries()
+		if clickedIdx >= 0 && clickedIdx < len(entries) {
+			m.treeView.Selected = clickedIdx
+			// Open file or toggle directory (like Enter)
+			return m.handleTreeEnter()
+		}
+	}
+
+	return m, nil
+}
+
+// toggleTreeView toggles the tree view sidebar visibility.
+func (m Model) toggleTreeView() (tea.Model, tea.Cmd) {
+	m.treeOpen = !m.treeOpen
+
+	// If opening and no tree exists, try to create one from current directory
+	if m.treeOpen && m.treeView == nil {
+		cwd, err := os.Getwd()
+		if err == nil {
+			tv, err := NewTreeView(cwd)
+			if err == nil {
+				m.treeView = tv
+			}
+		}
+	}
+
+	// Auto-focus tree when opening, unfocus when closing
+	if m.treeOpen && m.treeView != nil {
+		m.treeFocused = true
+		m.treeView.Focused = true
+	} else {
+		m.treeFocused = false
+		if m.treeView != nil {
+			m.treeView.Focused = false
+		}
+	}
+
+	// Resize editor to account for tree
+	editorHeight := m.height - m.statusHeight - 1
+	editorWidth := m.editorWidth()
+	for _, ed := range m.buffers {
+		ed.SetSize(editorWidth, editorHeight)
+	}
+
+	// Update tree size
+	if m.treeView != nil {
+		m.treeView.SetSize(m.treeWidth(), m.height)
+	}
+
+	return m, nil
+}
+
+// handleTreeKey handles keyboard input when tree view is focused.
+func (m Model) handleTreeKey(msg tea.KeyMsg, action input.Action) (tea.Model, tea.Cmd) {
+	switch action {
+	case input.ActionMoveUp:
+		m.treeView.MoveUp()
+	case input.ActionMoveDown:
+		m.treeView.MoveDown()
+	case input.ActionMoveRight:
+		m.treeView.Expand()
+	case input.ActionMoveLeft:
+		m.treeView.Collapse()
+	case input.ActionEscape:
+		// Move focus back to editor
+		m.treeFocused = false
+		m.treeView.Focused = false
+	case input.ActionInsertNewline:
+		// Enter: open file or toggle directory
+		return m.handleTreeEnter()
+	default:
+		// Pass other actions to normal dispatch
+		return m.dispatchAction(action)
+	}
+	return m, nil
+}
+
+// handleTreeEnter handles Enter key in tree view.
+func (m Model) handleTreeEnter() (tea.Model, tea.Cmd) {
+	if m.treeView == nil {
+		return m, nil
+	}
+
+	if m.treeView.IsSelectedDir() {
+		m.treeView.Toggle()
+	} else {
+		// Open the file
+		path := m.treeView.SelectedPath()
+		if path != "" {
+			return m.openFileFromPath(path)
+		}
+	}
+	return m, nil
+}
+
+// openFileFromPath opens a file by path.
+func (m Model) openFileFromPath(path string) (tea.Model, tea.Cmd) {
+	// Check if file is already open
+	for i, ed := range m.buffers {
+		if ed.Filepath == path {
+			m.activeBuffer = i
+			m.treeFocused = false
+			if m.treeView != nil {
+				m.treeView.Focused = false
+			}
+			return m, nil
+		}
+	}
+
+	// Open new buffer
+	ed := editor.New()
+	err := ed.OpenFile(path)
+	if err != nil {
+		m.message = "Error: " + err.Error()
+		return m, nil
+	}
+
+	editorHeight := m.height - m.statusHeight - 1
+	ed.SetSize(m.editorWidth(), editorHeight)
+
+	m.buffers = append(m.buffers, ed)
+	m.activeBuffer = len(m.buffers) - 1
+	m.message = "Opened: " + filepath.Base(path)
+
+	// Move focus to editor
+	m.treeFocused = false
+	if m.treeView != nil {
+		m.treeView.Focused = false
 	}
 
 	return m, nil
@@ -530,9 +757,29 @@ func (m Model) handleFolderSelected(path string) (tea.Model, tea.Cmd) {
 	err := os.Chdir(path)
 	if err != nil {
 		m.message = "Error: " + err.Error()
-	} else {
-		m.message = "Folder: " + path
+		m.mode = ModeEdit
+		m.fileDialog = nil
+		return m, nil
 	}
+
+	// Initialize or update tree view
+	tv, err := NewTreeView(path)
+	if err != nil {
+		m.message = "Folder opened, tree error: " + err.Error()
+	} else {
+		m.treeView = tv
+		m.treeOpen = true
+		m.treeView.SetSize(m.treeWidth(), m.height)
+		m.message = "Opened: " + filepath.Base(path)
+
+		// Resize editors for tree
+		editorHeight := m.height - m.statusHeight - 1
+		editorWidth := m.editorWidth()
+		for _, ed := range m.buffers {
+			ed.SetSize(editorWidth, editorHeight)
+		}
+	}
+
 	m.mode = ModeEdit
 	m.fileDialog = nil
 	return m, nil
@@ -633,16 +880,42 @@ func (m Model) View() string {
 	var background string
 
 	if !m.HasBuffers() {
-		// Show welcome screen
-		background = renderWelcome(m.width, m.height)
+		// Show welcome screen (with tree if open)
+		if m.treeOpen && m.treeView != nil {
+			treeW := m.treeWidth()
+			welcomeW := m.width - treeW - 1
+			treeContent := renderTreeView(m.treeView, treeW, m.height)
+			welcomeContent := renderWelcome(welcomeW, m.height)
+			background = combineHorizontal(treeContent, renderTreeBorder(m.height), welcomeContent, m.height)
+		} else {
+			background = renderWelcome(m.width, m.height)
+		}
 	} else {
 		ed := m.Editor()
 		// Tab bar takes 1 line, status bar takes 1 line
-		tabBar := renderTabBar(m.buffers, m.activeBuffer, m.width)
 		editorHeight := m.height - m.statusHeight - 1 // -1 for tab bar
-		editorView := renderEditor(ed, m.width, editorHeight)
-		statusBar := renderStatusBar(ed, m.width, m.message, m.activeBuffer+1, len(m.buffers))
-		background = tabBar + "\n" + editorView + "\n" + statusBar
+
+		if m.treeOpen && m.treeView != nil {
+			treeW := m.treeWidth()
+			editorW := m.editorWidth()
+
+			// Render tree (full height, no tab bar)
+			treeContent := renderTreeView(m.treeView, treeW, m.height)
+
+			// Render editor side (tab bar + editor + status)
+			tabBar := renderTabBar(m.buffers, m.activeBuffer, editorW)
+			editorView := renderEditor(ed, editorW, editorHeight)
+			statusBar := renderStatusBar(ed, editorW, m.message, m.activeBuffer+1, len(m.buffers))
+			editorSide := tabBar + "\n" + editorView + "\n" + statusBar
+
+			// Combine tree | border | editor
+			background = combineHorizontal(treeContent, renderTreeBorder(m.height), editorSide, m.height)
+		} else {
+			tabBar := renderTabBar(m.buffers, m.activeBuffer, m.width)
+			editorView := renderEditor(ed, m.width, editorHeight)
+			statusBar := renderStatusBar(ed, m.width, m.message, m.activeBuffer+1, len(m.buffers))
+			background = tabBar + "\n" + editorView + "\n" + statusBar
+		}
 	}
 
 	if m.mode == ModeFileDialog && m.fileDialog != nil {
@@ -650,4 +923,43 @@ func (m Model) View() string {
 	}
 
 	return background
+}
+
+// combineHorizontal combines multiple vertical sections side by side.
+func combineHorizontal(sections ...interface{}) string {
+	// Filter out strings and get height from last int argument
+	var parts []string
+	var height int
+	for _, s := range sections {
+		switch v := s.(type) {
+		case string:
+			parts = append(parts, v)
+		case int:
+			height = v
+		}
+	}
+
+	if len(parts) == 0 {
+		return ""
+	}
+
+	// Split each part into lines
+	allLines := make([][]string, len(parts))
+	for i, part := range parts {
+		allLines[i] = strings.Split(part, "\n")
+	}
+
+	// Combine line by line
+	var result []string
+	for row := 0; row < height; row++ {
+		var line strings.Builder
+		for _, lines := range allLines {
+			if row < len(lines) {
+				line.WriteString(lines[row])
+			}
+		}
+		result = append(result, line.String())
+	}
+
+	return strings.Join(result, "\n")
 }

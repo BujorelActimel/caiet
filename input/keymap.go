@@ -83,6 +83,7 @@ func NewDefaultKeymap() *Keymap {
 
 			// UI
 			{KeyType: tea.KeyEsc, Action: ActionEscape},
+			{KeyType: tea.KeyCtrlB, Action: ActionToggleTreeView},
 
 			// Chord starters
 			{KeyType: tea.KeyCtrlK, Action: ActionChordCtrlK},
