@@ -54,7 +54,8 @@ type FileEntry struct {
 type FileDialog struct {
 	mode       FileDialogMode
 	currentDir string
-	entries    []FileEntry
+	entries    []FileEntry  // All entries in current directory
+	filtered   []FileEntry  // Filtered entries based on search
 	selected   int
 	input      textinput.Model
 	focusInput bool
@@ -74,20 +75,20 @@ func NewFileDialog(mode FileDialogMode, startDir string) *FileDialog {
 	ti.CharLimit = 256
 	ti.Width = 30
 
+	if mode == FileDialogSave {
+		ti.Placeholder = "filename.txt"
+	} else {
+		ti.Placeholder = "type to search..."
+	}
+	ti.Focus() // Focus before copying to struct
+
 	fd := &FileDialog{
 		mode:       mode,
 		currentDir: startDir,
 		input:      ti,
-		focusInput: mode == FileDialogSave, // Focus input for save, list for open
+		focusInput: true, // Always start focused
 		width:      50,
 		height:     18,
-	}
-
-	if mode == FileDialogSave {
-		ti.Placeholder = "filename.txt"
-		ti.Focus()
-	} else {
-		ti.Placeholder = "filter..."
 	}
 
 	fd.loadEntries()
@@ -146,6 +147,51 @@ func (f *FileDialog) loadEntries() {
 
 	f.entries = append(f.entries, dirs...)
 	f.entries = append(f.entries, regularFiles...)
+	f.applyFilter()
+}
+
+// applyFilter filters entries based on the current input text.
+func (f *FileDialog) applyFilter() {
+	query := strings.ToLower(f.input.Value())
+
+	if query == "" {
+		// No filter - show all entries
+		f.filtered = f.entries
+		return
+	}
+
+	f.filtered = nil
+	for _, entry := range f.entries {
+		// Always include parent directory navigation
+		if entry.Name == ".." || entry.Name == "." {
+			f.filtered = append(f.filtered, entry)
+			continue
+		}
+
+		if fuzzyMatch(strings.ToLower(entry.Name), query) {
+			f.filtered = append(f.filtered, entry)
+		}
+	}
+
+	// Reset selection if out of bounds
+	if f.selected >= len(f.filtered) {
+		f.selected = 0
+	}
+}
+
+// fuzzyMatch checks if the pattern characters appear in order in the string.
+func fuzzyMatch(s, pattern string) bool {
+	if pattern == "" {
+		return true
+	}
+
+	pIdx := 0
+	for _, r := range s {
+		if pIdx < len(pattern) && r == rune(pattern[pIdx]) {
+			pIdx++
+		}
+	}
+	return pIdx == len(pattern)
 }
 
 // Title returns the dialog title based on mode.
@@ -182,35 +228,51 @@ func (f *FileDialog) Update(msg tea.KeyMsg) (bool, string) {
 		return f.handleEnter()
 
 	case tea.KeyUp:
-		if !f.focusInput && f.selected > 0 {
+		if f.selected > 0 {
 			f.selected--
 		}
 		return false, ""
 
 	case tea.KeyDown:
-		if !f.focusInput && f.selected < len(f.entries)-1 {
+		if f.selected < len(f.filtered)-1 {
 			f.selected++
 		}
 		return false, ""
 
 	case tea.KeyBackspace:
-		if f.focusInput {
+		if f.mode == FileDialogOpen || f.mode == FileDialogOpenFolder {
+			if f.input.Value() == "" {
+				// No filter text - go up a directory
+				f.currentDir = filepath.Dir(f.currentDir)
+				f.loadEntries()
+			} else {
+				// Remove character from filter
+				var cmd tea.Cmd
+				f.input, cmd = f.input.Update(msg)
+				_ = cmd
+				f.applyFilter()
+			}
+		} else if f.focusInput {
 			var cmd tea.Cmd
 			f.input, cmd = f.input.Update(msg)
 			_ = cmd
-		} else if f.mode == FileDialogOpen || f.mode == FileDialogOpenFolder {
-			// Go up a directory
-			f.currentDir = filepath.Dir(f.currentDir)
-			f.loadEntries()
 		}
 		return false, ""
-	}
 
-	// Pass to text input if focused
-	if f.focusInput {
-		var cmd tea.Cmd
-		f.input, cmd = f.input.Update(msg)
-		_ = cmd
+	case tea.KeyRunes, tea.KeySpace:
+		// Handle text input for filtering
+		if f.mode == FileDialogOpen || f.mode == FileDialogOpenFolder {
+			var cmd tea.Cmd
+			f.input, cmd = f.input.Update(msg)
+			_ = cmd
+			f.applyFilter()
+			return false, ""
+		} else if f.focusInput {
+			var cmd tea.Cmd
+			f.input, cmd = f.input.Update(msg)
+			_ = cmd
+		}
+		return false, ""
 	}
 
 	return false, ""
@@ -228,8 +290,8 @@ func (f *FileDialog) handleEnter() (bool, string) {
 	}
 
 	if f.mode == FileDialogOpenFolder {
-		if f.selected < len(f.entries) {
-			entry := f.entries[f.selected]
+		if f.selected < len(f.filtered) {
+			entry := f.filtered[f.selected]
 			if entry.IsDir {
 				if entry.Name == "." {
 					// Select current directory
@@ -237,11 +299,13 @@ func (f *FileDialog) handleEnter() (bool, string) {
 				}
 				if entry.Name == ".." {
 					f.currentDir = filepath.Dir(f.currentDir)
+					f.input.SetValue("") // Clear filter on directory change
 					f.loadEntries()
 					return false, ""
 				}
 				// Enter the directory
 				f.currentDir = filepath.Join(f.currentDir, entry.Name)
+				f.input.SetValue("") // Clear filter on directory change
 				f.loadEntries()
 				return false, ""
 			}
@@ -250,11 +314,11 @@ func (f *FileDialog) handleEnter() (bool, string) {
 	}
 
 	// Open/Save mode - handle selected entry
-	if f.selected >= len(f.entries) {
+	if f.selected >= len(f.filtered) {
 		return false, ""
 	}
 
-	entry := f.entries[f.selected]
+	entry := f.filtered[f.selected]
 	if entry.IsDir {
 		// Enter directory
 		if entry.Name == ".." {
@@ -262,6 +326,7 @@ func (f *FileDialog) handleEnter() (bool, string) {
 		} else {
 			f.currentDir = filepath.Join(f.currentDir, entry.Name)
 		}
+		f.input.SetValue("") // Clear filter on directory change
 		f.loadEntries()
 		return false, ""
 	}
@@ -282,6 +347,13 @@ func (f *FileDialog) handleEnter() (bool, string) {
 func (f *FileDialog) View() string {
 	var b strings.Builder
 
+	// Search input for Open mode
+	if f.mode == FileDialogOpen || f.mode == FileDialogOpenFolder {
+		b.WriteString(fdInputLabelStyle.Render("> "))
+		b.WriteString(f.input.View())
+		b.WriteString("\n")
+	}
+
 	// Current path
 	path := f.currentDir
 	if len(path) > f.width-10 {
@@ -291,9 +363,9 @@ func (f *FileDialog) View() string {
 	b.WriteString("\n\n")
 
 	// File listing
-	listHeight := f.height - 8
+	listHeight := f.height - 10 // Account for search input and path
 	if f.mode == FileDialogSave {
-		listHeight -= 2 // Room for input
+		listHeight -= 2 // Room for filename input
 	}
 
 	startIdx := 0
@@ -302,12 +374,12 @@ func (f *FileDialog) View() string {
 	}
 
 	endIdx := startIdx + listHeight
-	if endIdx > len(f.entries) {
-		endIdx = len(f.entries)
+	if endIdx > len(f.filtered) {
+		endIdx = len(f.filtered)
 	}
 
 	for i := startIdx; i < endIdx; i++ {
-		entry := f.entries[i]
+		entry := f.filtered[i]
 		name := entry.Name
 
 		if entry.IsDir {
@@ -327,7 +399,7 @@ func (f *FileDialog) View() string {
 			line = fdFileStyle.Render(name)
 		}
 
-		if i == f.selected && !f.focusInput {
+		if i == f.selected {
 			line = fdSelectedStyle.Render(name)
 		}
 
@@ -356,9 +428,9 @@ func (f *FileDialog) View() string {
 	case FileDialogSave:
 		help = "Tab: switch • Enter: confirm • Esc: cancel"
 	case FileDialogOpenFolder:
-		help = "Enter: open/select • . = current dir • Esc: cancel"
+		help = "Type to filter • Enter: open • Esc: cancel"
 	default:
-		help = "Enter: open • Backspace: up • Esc: cancel"
+		help = "Type to filter • Enter: open • Esc: cancel"
 	}
 	b.WriteString(fdLabelStyle.Render(help))
 

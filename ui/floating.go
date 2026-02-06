@@ -99,14 +99,6 @@ func (f *FloatingPanel) OverlayOn(content, background string, screenWidth, scree
 		bgLines = append(bgLines, "")
 	}
 
-	// Pad background lines to full width
-	for i := range bgLines {
-		lineWidth := lipgloss.Width(bgLines[i])
-		if lineWidth < screenWidth {
-			bgLines[i] += strings.Repeat(" ", screenWidth-lineWidth)
-		}
-	}
-
 	// Build the panel
 	titleBar := floatingTitle.Render(f.Title)
 
@@ -144,28 +136,69 @@ func (f *FloatingPanel) OverlayOn(content, background string, screenWidth, scree
 		topPad = 0
 	}
 
-	// Overlay panel on background
+	// Overlay panel on background using ANSI-aware slicing
 	for i, panelLine := range panelLines {
 		bgIdx := topPad + i
 		if bgIdx >= 0 && bgIdx < len(bgLines) {
-			bgRunes := []rune(bgLines[bgIdx])
-			panelRunes := []rune(panelLine)
+			panelVisibleWidth := lipgloss.Width(panelLine)
+			rightStart := leftPad + panelVisibleWidth
 
-			// Ensure background line is long enough
-			for len(bgRunes) < leftPad+len(panelRunes) {
-				bgRunes = append(bgRunes, ' ')
-			}
+			// Get left portion of background (before panel)
+			leftPart := sliceAnsiString(bgLines[bgIdx], 0, leftPad)
+			// Get right portion of background (after panel)
+			rightPart := sliceAnsiString(bgLines[bgIdx], rightStart, screenWidth)
 
-			// Replace portion with panel
-			for j, r := range panelRunes {
-				if leftPad+j < len(bgRunes) {
-					bgRunes[leftPad+j] = r
-				}
-			}
-
-			bgLines[bgIdx] = string(bgRunes)
+			// Combine: left background + reset + panel + reset + right background
+			bgLines[bgIdx] = leftPart + "\x1b[0m" + panelLine + "\x1b[0m" + rightPart
 		}
 	}
 
 	return strings.Join(bgLines[:screenHeight], "\n")
+}
+
+// sliceAnsiString extracts a substring by visible character positions, preserving ANSI codes.
+func sliceAnsiString(s string, start, end int) string {
+	var result strings.Builder
+	visiblePos := 0
+	inEscape := false
+	escapeSeq := strings.Builder{}
+
+	for _, r := range s {
+		if r == '\x1b' {
+			inEscape = true
+			escapeSeq.Reset()
+			escapeSeq.WriteRune(r)
+			continue
+		}
+
+		if inEscape {
+			escapeSeq.WriteRune(r)
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				inEscape = false
+				// Include ANSI sequence if we're in the visible range
+				if visiblePos >= start && visiblePos < end {
+					result.WriteString(escapeSeq.String())
+				}
+			}
+			continue
+		}
+
+		// Regular visible character
+		if visiblePos >= start && visiblePos < end {
+			result.WriteRune(r)
+		}
+		visiblePos++
+
+		if visiblePos >= end {
+			break
+		}
+	}
+
+	// Pad with spaces if we didn't have enough characters
+	for visiblePos < end && visiblePos >= start {
+		result.WriteRune(' ')
+		visiblePos++
+	}
+
+	return result.String()
 }
