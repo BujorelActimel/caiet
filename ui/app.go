@@ -20,7 +20,9 @@ const (
 
 // Model is the main bubbletea model for the editor.
 type Model struct {
-	Editor *editor.Editor
+	// Multiple buffer support
+	buffers      []*editor.Editor
+	activeBuffer int
 
 	width  int
 	height int
@@ -47,10 +49,11 @@ type Model struct {
 	isDragging bool
 }
 
-// New creates a new UI model.
+// New creates a new UI model with no buffers (shows welcome screen).
 func New() Model {
 	return Model{
-		Editor:       editor.New(),
+		buffers:      nil,
+		activeBuffer: -1,
 		statusHeight: 1,
 		mode:         ModeEdit,
 		keymap:       input.NewDefaultKeymap(),
@@ -61,11 +64,27 @@ func New() Model {
 // NewWithFile creates a new UI model with a file loaded.
 func NewWithFile(path string) (Model, error) {
 	m := New()
-	err := m.Editor.OpenFile(path)
+	ed := editor.New()
+	err := ed.OpenFile(path)
 	if err != nil {
 		return m, err
 	}
+	m.buffers = append(m.buffers, ed)
+	m.activeBuffer = 0
 	return m, nil
+}
+
+// Editor returns the currently active editor, or nil if no buffers.
+func (m *Model) Editor() *editor.Editor {
+	if m.activeBuffer < 0 || m.activeBuffer >= len(m.buffers) {
+		return nil
+	}
+	return m.buffers[m.activeBuffer]
+}
+
+// HasBuffers returns true if there are open buffers.
+func (m *Model) HasBuffers() bool {
+	return len(m.buffers) > 0
 }
 
 // Init implements tea.Model.
@@ -83,7 +102,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 
 	case tea.MouseMsg:
-		if m.mode == ModeEdit {
+		if m.mode == ModeEdit && m.HasBuffers() {
 			return m.handleMouse(msg)
 		}
 		return m, nil
@@ -91,7 +110,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		m.Editor.SetSize(m.width, m.height-m.statusHeight)
+		// Update size for all buffers (account for tab bar + status bar)
+		editorHeight := m.height - m.statusHeight - 1 // -1 for tab bar
+		for _, ed := range m.buffers {
+			ed.SetSize(m.width, editorHeight)
+		}
 		return m, nil
 
 	case input.ChordTimeoutMsg:
@@ -117,17 +140,35 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Look up action from keymap
 	action := m.keymap.Lookup(msg)
 
+	// If no buffers, only allow certain actions
+	if !m.HasBuffers() {
+		switch action {
+		case input.ActionQuit:
+			return m, tea.Quit
+		case input.ActionNewBuffer:
+			return m.newBuffer()
+		case input.ActionOpen:
+			return m.openFile()
+		case input.ActionOpenFolder:
+			return m.openFolder()
+		case input.ActionChordCtrlK:
+			m.message = "Ctrl+K ..."
+			return m, m.chordHandler.StartChord(input.ChordPrefix(action))
+		}
+		return m, nil
+	}
+
 	// Handle special cases not in keymap
 	if action == input.ActionNone {
 		// Handle rune input
 		if msg.Type == tea.KeyRunes {
 			for _, r := range msg.Runes {
-				m.Editor.InsertRune(r)
+				m.Editor().InsertRune(r)
 			}
 			return m, nil
 		}
 		if msg.Type == tea.KeySpace {
-			m.Editor.InsertRune(' ')
+			m.Editor().InsertRune(' ')
 			return m, nil
 		}
 		return m, nil
@@ -152,6 +193,8 @@ func (m Model) handleChord(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 // dispatchAction routes an action to the appropriate editor method.
 func (m Model) dispatchAction(action input.Action) (tea.Model, tea.Cmd) {
+	ed := m.Editor()
+
 	switch action {
 	// File operations
 	case input.ActionSave:
@@ -162,90 +205,164 @@ func (m Model) dispatchAction(action input.Action) (tea.Model, tea.Cmd) {
 		return m.openFolder()
 	case input.ActionQuit:
 		return m, tea.Quit
-	case input.ActionClose:
-		return m, tea.Quit
+
+	// Buffer management
+	case input.ActionNewBuffer:
+		return m.newBuffer()
+	case input.ActionCloseBuffer:
+		return m.closeBuffer()
+	case input.ActionNextBuffer:
+		return m.nextBuffer()
+	case input.ActionPrevBuffer:
+		return m.prevBuffer()
 
 	// Undo/Redo
 	case input.ActionUndo:
-		m.Editor.Undo()
+		if ed != nil {
+			ed.Undo()
+		}
 	case input.ActionRedo:
-		m.Editor.Redo()
+		if ed != nil {
+			ed.Redo()
+		}
 
 	// Clipboard
 	case input.ActionCut:
-		m.Editor.Cut()
+		if ed != nil {
+			ed.Cut()
+		}
 	case input.ActionCopy:
-		m.Editor.Copy()
+		if ed != nil {
+			ed.Copy()
+		}
 	case input.ActionPaste:
-		m.Editor.Paste()
+		if ed != nil {
+			ed.Paste()
+		}
 
 	// Line operations
 	case input.ActionDeleteLine:
-		m.Editor.DeleteLine()
+		if ed != nil {
+			ed.DeleteLine()
+		}
 	case input.ActionMoveLineUp:
-		m.Editor.MoveLineUp()
+		if ed != nil {
+			ed.MoveLineUp()
+		}
 	case input.ActionMoveLineDown:
-		m.Editor.MoveLineDown()
+		if ed != nil {
+			ed.MoveLineDown()
+		}
 	case input.ActionToggleComment:
-		m.Editor.ToggleComment()
+		if ed != nil {
+			ed.ToggleComment()
+		}
 
 	// Selection
 	case input.ActionSelectAll:
-		m.Editor.SelectAll()
+		if ed != nil {
+			ed.SelectAll()
+		}
 
 	// Movement (without selection)
 	case input.ActionMoveLeft:
-		m.Editor.MoveCursorLeft(false)
+		if ed != nil {
+			ed.MoveCursorLeft(false)
+		}
 	case input.ActionMoveRight:
-		m.Editor.MoveCursorRight(false)
+		if ed != nil {
+			ed.MoveCursorRight(false)
+		}
 	case input.ActionMoveUp:
-		m.Editor.MoveCursorUp(false)
+		if ed != nil {
+			ed.MoveCursorUp(false)
+		}
 	case input.ActionMoveDown:
-		m.Editor.MoveCursorDown(false)
+		if ed != nil {
+			ed.MoveCursorDown(false)
+		}
 	case input.ActionMoveWordLeft:
-		m.Editor.MoveCursorWordLeft(false)
+		if ed != nil {
+			ed.MoveCursorWordLeft(false)
+		}
 	case input.ActionMoveWordRight:
-		m.Editor.MoveCursorWordRight(false)
+		if ed != nil {
+			ed.MoveCursorWordRight(false)
+		}
 	case input.ActionMoveLineStart:
-		m.Editor.MoveCursorToLineStart(false)
+		if ed != nil {
+			ed.MoveCursorToLineStart(false)
+		}
 	case input.ActionMoveLineEnd:
-		m.Editor.MoveCursorToLineEnd(false)
+		if ed != nil {
+			ed.MoveCursorToLineEnd(false)
+		}
 	case input.ActionPageUp:
-		m.Editor.PageUp()
+		if ed != nil {
+			ed.PageUp()
+		}
 	case input.ActionPageDown:
-		m.Editor.PageDown()
+		if ed != nil {
+			ed.PageDown()
+		}
 
 	// Movement (with selection)
 	case input.ActionSelectLeft:
-		m.Editor.MoveCursorLeft(true)
+		if ed != nil {
+			ed.MoveCursorLeft(true)
+		}
 	case input.ActionSelectRight:
-		m.Editor.MoveCursorRight(true)
+		if ed != nil {
+			ed.MoveCursorRight(true)
+		}
 	case input.ActionSelectUp:
-		m.Editor.MoveCursorUp(true)
+		if ed != nil {
+			ed.MoveCursorUp(true)
+		}
 	case input.ActionSelectDown:
-		m.Editor.MoveCursorDown(true)
+		if ed != nil {
+			ed.MoveCursorDown(true)
+		}
 	case input.ActionSelectWordLeft:
-		m.Editor.MoveCursorWordLeft(true)
+		if ed != nil {
+			ed.MoveCursorWordLeft(true)
+		}
 	case input.ActionSelectWordRight:
-		m.Editor.MoveCursorWordRight(true)
+		if ed != nil {
+			ed.MoveCursorWordRight(true)
+		}
 	case input.ActionSelectLineStart:
-		m.Editor.MoveCursorToLineStart(true)
+		if ed != nil {
+			ed.MoveCursorToLineStart(true)
+		}
 	case input.ActionSelectLineEnd:
-		m.Editor.MoveCursorToLineEnd(true)
+		if ed != nil {
+			ed.MoveCursorToLineEnd(true)
+		}
 
 	// Text input
 	case input.ActionInsertNewline:
-		m.Editor.InsertNewline()
+		if ed != nil {
+			ed.InsertNewline()
+		}
 	case input.ActionInsertTab:
-		m.Editor.InsertTab()
+		if ed != nil {
+			ed.InsertTab()
+		}
 	case input.ActionBackspace:
-		m.Editor.Backspace()
+		if ed != nil {
+			ed.Backspace()
+		}
 	case input.ActionDelete:
-		m.Editor.Delete()
+		if ed != nil {
+			ed.Delete()
+		}
 
 	// UI
 	case input.ActionEscape:
-		m.Editor.Cursor.ClearSelection()
+		if ed != nil {
+			ed.Cursor.ClearSelection()
+		}
 		m.chordHandler.Clear()
 
 	// Chord starters
@@ -259,20 +376,37 @@ func (m Model) dispatchAction(action input.Action) (tea.Model, tea.Cmd) {
 
 // handleMouse processes mouse input.
 func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	// Check if click is in editor area (not status bar)
-	editorHeight := m.height - m.statusHeight
-	if msg.Y >= editorHeight {
+	ed := m.Editor()
+	if ed == nil {
 		return m, nil
 	}
 
-	gutterWidth := GutterWidth(m.Editor.Buffer.LineCount())
+	// Tab bar is at Y=0
+	if msg.Y == 0 {
+		// Handle tab bar clicks
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			return m.handleTabBarClick(msg.X)
+		}
+		return m, nil
+	}
+
+	// Check if click is in editor area (between tab bar and status bar)
+	editorHeight := m.height - m.statusHeight - 1 // -1 for tab bar
+	if msg.Y > editorHeight {
+		return m, nil
+	}
+
+	// Adjust Y for tab bar offset
+	adjustedY := msg.Y - 1
+
+	gutterWidth := GutterWidth(ed.Buffer.LineCount())
 
 	switch msg.Button {
 	case tea.MouseButtonWheelUp:
-		m.Editor.Viewport.ScrollUp(3)
+		ed.Viewport.ScrollUp(3)
 		return m, nil
 	case tea.MouseButtonWheelDown:
-		m.Editor.Viewport.ScrollDown(3, m.Editor.Buffer.LineCount())
+		ed.Viewport.ScrollDown(3, ed.Buffer.LineCount())
 		return m, nil
 	}
 
@@ -281,7 +415,7 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if msg.Button == tea.MouseButtonLeft {
 			m.isDragging = true
 			// Move cursor on click, selection starts on drag
-			m.Editor.SetCursorFromScreen(msg.X, msg.Y, gutterWidth, false, false)
+			ed.SetCursorFromScreen(msg.X, adjustedY, gutterWidth, false, false)
 		}
 
 	case tea.MouseActionRelease:
@@ -290,10 +424,39 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	case tea.MouseActionMotion:
 		if m.isDragging {
 			// Extend selection while dragging
-			m.Editor.SetCursorFromScreen(msg.X, msg.Y, gutterWidth, false, true)
+			ed.SetCursorFromScreen(msg.X, adjustedY, gutterWidth, false, true)
 		}
 	}
 
+	return m, nil
+}
+
+// handleTabBarClick handles clicks on the tab bar to switch buffers.
+func (m Model) handleTabBarClick(x int) (tea.Model, tea.Cmd) {
+	// Calculate which tab was clicked based on x position
+	// This is approximate - we measure tab widths
+	currentX := 0
+	for i, ed := range m.buffers {
+		name := ed.Filepath
+		if name == "" {
+			name = "untitled"
+		} else {
+			name = filepath.Base(name)
+		}
+
+		// Account for dirty indicator and padding
+		tabWidth := len(name) + 2 // +2 for padding
+		if ed.Dirty {
+			tabWidth += 2 // "● " prefix
+		}
+		tabWidth += 1 // separator
+
+		if x >= currentX && x < currentX+tabWidth {
+			m.activeBuffer = i
+			return m, nil
+		}
+		currentX += tabWidth
+	}
 	return m, nil
 }
 
@@ -323,7 +486,13 @@ func (m Model) handleFileDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 // handleSaveComplete handles completion of save dialog.
 func (m Model) handleSaveComplete(path string) (tea.Model, tea.Cmd) {
-	err := m.Editor.SaveAs(path)
+	ed := m.Editor()
+	if ed == nil {
+		m.fileDialog = nil
+		return m, nil
+	}
+
+	err := ed.SaveAs(path)
 	if err != nil {
 		m.message = "Error: " + err.Error()
 	} else {
@@ -335,12 +504,23 @@ func (m Model) handleSaveComplete(path string) (tea.Model, tea.Cmd) {
 
 // handleOpenComplete handles completion of open dialog.
 func (m Model) handleOpenComplete(path string) (tea.Model, tea.Cmd) {
-	err := m.Editor.OpenFile(path)
+	// Create a new buffer for the opened file
+	ed := editor.New()
+	err := ed.OpenFile(path)
 	if err != nil {
 		m.message = "Error: " + err.Error()
-	} else {
-		m.message = "Opened: " + filepath.Base(path)
+		m.fileDialog = nil
+		return m, nil
 	}
+
+	// Set size for the new editor (account for tab bar)
+	editorHeight := m.height - m.statusHeight - 1 // -1 for tab bar
+	ed.SetSize(m.width, editorHeight)
+
+	// Add to buffers and switch to it
+	m.buffers = append(m.buffers, ed)
+	m.activeBuffer = len(m.buffers) - 1
+	m.message = "Opened: " + filepath.Base(path)
 	m.fileDialog = nil
 	return m, nil
 }
@@ -360,7 +540,12 @@ func (m Model) handleFolderSelected(path string) (tea.Model, tea.Cmd) {
 
 // save attempts to save the file, prompting for filename if needed.
 func (m Model) save() (tea.Model, tea.Cmd) {
-	err := m.Editor.Save()
+	ed := m.Editor()
+	if ed == nil {
+		return m, nil
+	}
+
+	err := ed.Save()
 	if err != nil {
 		if errors.Is(err, editor.ErrNoFilepath) {
 			// No filepath - open save dialog
@@ -390,16 +575,75 @@ func (m Model) openFolder() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// newBuffer creates a new empty buffer.
+func (m Model) newBuffer() (tea.Model, tea.Cmd) {
+	ed := editor.New()
+	editorHeight := m.height - m.statusHeight - 1 // -1 for tab bar
+	ed.SetSize(m.width, editorHeight)
+	m.buffers = append(m.buffers, ed)
+	m.activeBuffer = len(m.buffers) - 1
+	m.message = "New buffer"
+	return m, nil
+}
+
+// closeBuffer closes the current buffer.
+func (m Model) closeBuffer() (tea.Model, tea.Cmd) {
+	if !m.HasBuffers() {
+		return m, tea.Quit
+	}
+
+	// Remove current buffer
+	m.buffers = append(m.buffers[:m.activeBuffer], m.buffers[m.activeBuffer+1:]...)
+
+	// Adjust active buffer index
+	if len(m.buffers) == 0 {
+		m.activeBuffer = -1
+		m.message = ""
+	} else if m.activeBuffer >= len(m.buffers) {
+		m.activeBuffer = len(m.buffers) - 1
+	}
+
+	return m, nil
+}
+
+// nextBuffer switches to the next buffer.
+func (m Model) nextBuffer() (tea.Model, tea.Cmd) {
+	if len(m.buffers) <= 1 {
+		return m, nil
+	}
+	m.activeBuffer = (m.activeBuffer + 1) % len(m.buffers)
+	return m, nil
+}
+
+// prevBuffer switches to the previous buffer.
+func (m Model) prevBuffer() (tea.Model, tea.Cmd) {
+	if len(m.buffers) <= 1 {
+		return m, nil
+	}
+	m.activeBuffer = (m.activeBuffer - 1 + len(m.buffers)) % len(m.buffers)
+	return m, nil
+}
+
 // View implements tea.Model.
 func (m Model) View() string {
 	if m.width == 0 || m.height == 0 {
 		return ""
 	}
 
-	editorView := renderEditor(m.Editor, m.width, m.height-m.statusHeight)
-	statusBar := renderStatusBar(m.Editor, m.width, m.message)
+	var background string
 
-	background := editorView + "\n" + statusBar
+	if !m.HasBuffers() {
+		// Show welcome screen
+		background = renderWelcome(m.width, m.height)
+	} else {
+		ed := m.Editor()
+		// Tab bar takes 1 line, status bar takes 1 line
+		tabBar := renderTabBar(m.buffers, m.activeBuffer, m.width)
+		editorHeight := m.height - m.statusHeight - 1 // -1 for tab bar
+		editorView := renderEditor(ed, m.width, editorHeight)
+		statusBar := renderStatusBar(ed, m.width, m.message, m.activeBuffer+1, len(m.buffers))
+		background = tabBar + "\n" + editorView + "\n" + statusBar
+	}
 
 	if m.mode == ModeFileDialog && m.fileDialog != nil {
 		return m.fileDialog.RenderOverlay(background, m.width, m.height)

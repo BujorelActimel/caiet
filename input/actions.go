@@ -62,6 +62,12 @@ const (
 	// UI
 	ActionEscape
 
+	// Buffer management
+	ActionNewBuffer
+	ActionNextBuffer
+	ActionPrevBuffer
+	ActionCloseBuffer
+
 	// Chord starters
 	ActionChordCtrlK
 )
@@ -108,6 +114,10 @@ func (a Action) String() string {
 		ActionBackspace:      "Backspace",
 		ActionDelete:         "Delete",
 		ActionEscape:         "Escape",
+		ActionNewBuffer:      "NewBuffer",
+		ActionNextBuffer:     "NextBuffer",
+		ActionPrevBuffer:     "PrevBuffer",
+		ActionCloseBuffer:    "CloseBuffer",
 		ActionChordCtrlK:     "ChordCtrlK",
 	}
 	if name, ok := names[a]; ok {

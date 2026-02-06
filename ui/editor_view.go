@@ -300,10 +300,15 @@ func insertCursor(line string, col int) string {
 }
 
 // renderStatusBar renders the bottom status bar.
-func renderStatusBar(e *editor.Editor, width int, message string) string {
-	// Right side: cursor position (fixed format for stability)
+func renderStatusBar(e *editor.Editor, width int, message string, bufferNum, totalBuffers int) string {
+	// Right side: buffer indicator and cursor position
+	bufferIndicator := ""
+	if totalBuffers > 1 {
+		bufferIndicator = fmt.Sprintf("[%d/%d]  ", bufferNum, totalBuffers)
+	}
 	position := fmt.Sprintf("Ln %d, Col %d", e.Cursor.Line+1, e.Cursor.Col+1)
-	rightLen := len(position)
+	rightPart := bufferIndicator + position
+	rightLen := len(rightPart)
 
 	// Left side: filename and dirty indicator
 	filename := e.Filepath
@@ -345,7 +350,7 @@ func renderStatusBar(e *editor.Editor, width int, message string) string {
 	}
 
 	// Build content ensuring it fits
-	content := left + strings.Repeat(" ", padding) + position
+	content := left + strings.Repeat(" ", padding) + rightPart
 
 	// Final safety: truncate to width
 	contentRunes := []rune(stripAnsi(content))

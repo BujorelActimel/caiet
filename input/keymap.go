@@ -28,7 +28,8 @@ func NewDefaultKeymap() *Keymap {
 			{KeyType: tea.KeyCtrlS, Action: ActionSave},
 			{KeyType: tea.KeyCtrlO, Action: ActionOpen},
 			{KeyType: tea.KeyCtrlQ, Action: ActionQuit},
-			{KeyType: tea.KeyCtrlW, Action: ActionClose},
+			{KeyType: tea.KeyCtrlN, Action: ActionNewBuffer},
+			{KeyType: tea.KeyCtrlW, Action: ActionCloseBuffer},
 
 			// Undo/Redo
 			{KeyType: tea.KeyCtrlZ, Action: ActionUndo},
@@ -38,6 +39,10 @@ func NewDefaultKeymap() *Keymap {
 			{KeyType: tea.KeyCtrlX, Action: ActionCut},
 			{KeyType: tea.KeyCtrlC, Action: ActionCopy},
 			{KeyType: tea.KeyCtrlV, Action: ActionPaste},
+
+			// Buffer switching (Alt+Left/Right)
+			{KeyType: tea.KeyLeft, Alt: true, Action: ActionPrevBuffer},
+			{KeyType: tea.KeyRight, Alt: true, Action: ActionNextBuffer},
 
 			// Line operations
 			{KeyType: tea.KeyUp, Alt: true, Action: ActionMoveLineUp},
@@ -86,6 +91,9 @@ func NewDefaultKeymap() *Keymap {
 			// Redo alternatives (some terminals send these)
 			"ctrl+shift+z": ActionRedo,
 			"ctrl+Z":       ActionRedo,
+			// Buffer switching (multiple options for terminal compatibility)
+			"ctrl+tab":       ActionNextBuffer,
+			"ctrl+shift+tab": ActionPrevBuffer,
 		},
 		chords: make(map[string]map[tea.KeyType]Action),
 	}
